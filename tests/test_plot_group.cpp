@@ -275,4 +275,277 @@ TEST_CASE("plot-group-dense-chunk")
     }
 }
 
+namespace {
+struct SparseIndexFixture {
+    static constexpr size_t stride = PlotGroupFile::CHUNKS_PER_CHECKPOINT;
+    std::string path;
+    PlotGroupFile::Header header {};
+    BitWriter encoded;
+    std::vector<PlotGroupFile::Checkpoint> checkpoints;
+    uint64_t count;
+    uint64_t base_size;
+    uint64_t extra;
+
+    SparseIndexFixture(uint8_t k, std::string const& name)
+        : path(".test_plots/" + name + ".gplot")
+        , count(PlotGroupFile::getChunkCountForK(k))
+    {
+        header.magic = PlotGroupFile::MAGIC;
+        header.version = PlotGroupFile::FORMAT_VERSION;
+        header.k = k;
+        header.strength = 2;
+        header.group_size = k == 20 ? 3 : 1;
+        header.memo_length = 7;
+        base_size = k == 20 ? gsz_expected_for_g(3) : 5;
+        extra = uint64_t(1) << gsz_rice_k_for_g(header.group_size);
+
+        // A larger first chunk makes successive blocks start at different bits within a byte.
+        std::array<uint64_t, stride> sizes;
+        sizes.fill(base_size);
+        sizes.front() += extra;
+        for (size_t first = 0; first < count; first += stride) {
+            checkpoints.push_back({ encoded.bitCount(), offset(first) });
+            gsz_encode(sizes, header.group_size, encoded);
+        }
+        header.chunk_index_offset = offset(count);
+        checkpoints.push_back({ encoded.bitCount(), header.chunk_index_offset });
+        std::filesystem::create_directories(".test_plots");
+        write(encoded.asBytes());
+    }
+
+    ~SparseIndexFixture()
+    {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+    }
+
+    uint64_t offset(uint64_t chunk) const
+    {
+        return sizeof(header) + header.memo_length + base_size * chunk
+            + cdiv(chunk, stride) * extra;
+    }
+
+    void write(std::span<uint8_t const> bytes) const
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        out.write(reinterpret_cast<char const*>(&header), sizeof(header));
+        out.seekp(header.chunk_index_offset);
+        out.write(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+    }
+};
+}
+
+TEST_CASE("buildSparseIndex records the writer's bit and file offsets")
+{
+    for (uint8_t k: std::array<uint8_t, 3> { 18, 20, 28 }) {
+        CAPTURE(k);
+        SparseIndexFixture fixture(k, "build-sparse-index");
+        auto plot = PlotGroupFile::open(fixture.path);
+        std::vector<PlotGroupFile::Checkpoint> storage(PlotGroupFile::getCheckpointCountForK(k));
+        auto index = plot.buildSparseIndex(storage);
+        CHECK(index.checkpoints.data() == storage.data());
+        CHECK(index.info == plot.getInfo());
+        REQUIRE(index.checkpoints.size() == fixture.checkpoints.size());
+        for (size_t i = 0; i < index.checkpoints.size(); ++i) {
+            CAPTURE(i);
+            CHECK(index.checkpoints[i].bit_position == fixture.checkpoints[i].bit_position);
+            CHECK(index.checkpoints[i].chunk_offset == fixture.checkpoints[i].chunk_offset);
+        }
+        if (k == 28) {
+            CHECK(index.checkpoints.size() == 1025);
+            CHECK(sizeof(index.checkpoints.front()) == 16);
+        }
+    }
+}
+
+TEST_CASE("buildSparseIndex rejects incorrectly sized checkpoint buffers before writing")
+{
+    SparseIndexFixture fixture(18, "sparse-index-capacity");
+    auto plot = PlotGroupFile::open(fixture.path);
+    REQUIRE(PlotGroupFile::getCheckpointCountForK(18) == 2);
+    std::array<PlotGroupFile::Checkpoint, 3> storage {};
+    for (size_t count: { 0u, 1u, 3u }) {
+        CAPTURE(count);
+        auto checkpoints = std::span(storage).first(count);
+        CHECK_THROWS_AS(plot.buildSparseIndex(checkpoints), std::invalid_argument);
+        PlotGroupFile::SparseIndex index { plot.getInfo(), checkpoints };
+        CHECK_THROWS_AS(
+            plot.locateChunks(index, std::array { Range { 0, 0 } }), std::invalid_argument);
+        for (auto const& checkpoint: storage) {
+            CHECK(checkpoint.bit_position == 0);
+            CHECK(checkpoint.chunk_offset == 0);
+        }
+    }
+}
+
+TEST_CASE("locateChunks resolves only the requested chunks from writer checkpoints")
+{
+    for (uint8_t k: std::array<uint8_t, 3> { 18, 20, 28 }) {
+        CAPTURE(k);
+        SparseIndexFixture fixture(k, "locate-chunks");
+        auto plot = PlotGroupFile::open(fixture.path);
+        PlotGroupFile::SparseIndex index { plot.getInfo(), fixture.checkpoints };
+        uint64_t const boundary = std::min<uint64_t>(fixture.stride, fixture.count / 2);
+        uint64_t const span = uint64_t(1)
+            << (fixture.header.k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
+        uint64_t const last = fixture.count - 1;
+        auto range
+            = [&](uint64_t first, uint64_t end) { return Range { first * span, end * span - 1 }; };
+
+        CHECK(plot.locateChunks(index, {}).empty());
+        if (fixture.count > fixture.stride) {
+            REQUIRE(index.checkpoints[1].bit_position % 8 != 0);
+        }
+        // The range includes the first fragment on the boundary. The next request repeats it.
+        std::array ranges { range(last - 1, last + 1),
+            Range { boundary * span - 1, boundary * span },
+            Range { boundary * span, boundary * span },
+            range(0, 2),
+            range(boundary + 3, boundary + 4) };
+        auto locations = plot.locateChunks(index, ranges);
+        std::array<uint64_t, 7> chunks {
+            0, 1, boundary - 1, boundary, boundary + 3, last - 1, last
+        };
+        REQUIRE(locations.size() == chunks.size());
+        for (auto chunk: chunks) {
+            CAPTURE(chunk);
+            auto const& location = locations.at(chunk);
+            CHECK(location.offset == fixture.offset(chunk));
+            CHECK(location.size == fixture.offset(chunk + 1) - fixture.offset(chunk));
+        }
+
+        for (Range bad: { Range { 2, 1 }, range(fixture.count, fixture.count + 1) }) {
+            CHECK_THROWS_AS(plot.locateChunks(index, std::array { bad }), std::out_of_range);
+        }
+        ++index.info.meta_group;
+        CHECK_THROWS_AS(plot.locateChunks(index, ranges), std::runtime_error);
+    }
+}
+
+TEST_CASE("plot-group-sparse-index rejects damaged blocks")
+{
+    SparseIndexFixture fixture(20, "damaged-sparse-index");
+    std::vector<PlotGroupFile::Checkpoint> storage(fixture.checkpoints.size());
+    auto index = PlotGroupFile::open(fixture.path).buildSparseIndex(storage);
+    auto bytes = fixture.encoded.asBytes();
+    uint64_t const last = (uint64_t(1) << (2 * fixture.header.k)) - 1;
+    std::array first_chunk { Range { 0, 0 } };
+    std::array last_chunk { Range { last, last } };
+
+    SUBCASE("a lookup confined to the last block skips the damaged first block")
+    {
+        std::vector<uint8_t> damaged(bytes.begin(), bytes.end());
+        std::fill_n(damaged.begin(), 32, uint8_t{0xff});
+        fixture.write(damaged);
+        auto plot = PlotGroupFile::open(fixture.path);
+        auto locations = plot.locateChunks(index, last_chunk);
+        CHECK(locations.at(fixture.count - 1).offset == fixture.offset(fixture.count - 1));
+        CHECK_THROWS(plot.locateChunks(index, first_chunk));
+        CHECK_THROWS(plot.buildSparseIndex(storage));
+    }
+    SUBCASE("truncating the index invalidates both cached and fresh lookups")
+    {
+        fixture.write(bytes.first(bytes.size() - 3));
+        auto plot = PlotGroupFile::open(fixture.path);
+        CHECK_THROWS(plot.locateChunks(index, first_chunk));
+        CHECK_THROWS(plot.buildSparseIndex(storage));
+    }
+    SUBCASE("the index cannot overlap the memo")
+    {
+        fixture.header.chunk_index_offset = sizeof(fixture.header);
+        fixture.write(bytes);
+        CHECK_THROWS_AS(PlotGroupFile::open(fixture.path), std::runtime_error);
+    }
+    SUBCASE("a complete extra byte is invalid even when it is zero")
+    {
+        std::vector<uint8_t> extended(bytes.begin(), bytes.end());
+        extended.push_back(0);
+        fixture.write(extended);
+        CHECK_THROWS_AS(
+            PlotGroupFile::open(fixture.path).buildSparseIndex(storage), std::runtime_error);
+    }
+    SUBCASE("unused bits in the last byte must be zero")
+    {
+        auto const bit_count = fixture.encoded.bitCount();
+        REQUIRE(bit_count % 8 != 0);
+        std::vector<uint8_t> damaged(bytes.begin(), bytes.end());
+        damaged.at(bit_count / 8) |= 0x80;
+        fixture.write(damaged);
+        CHECK_THROWS_AS(
+            PlotGroupFile::open(fixture.path).buildSparseIndex(storage), std::runtime_error);
+    }
+    SUBCASE("a chunk can be too short even when the sizes sum to the data length")
+    {
+        std::vector<uint64_t> sizes(fixture.count, fixture.base_size);
+        sizes.back() = 3;
+        fixture.header.chunk_index_offset = sizeof(fixture.header) + fixture.header.memo_length
+            + (fixture.count - 1) * fixture.base_size + sizes.back();
+        BitWriter encoded;
+        gsz_encode(sizes, fixture.header.group_size, encoded);
+        fixture.write(encoded.asBytes());
+        CHECK_THROWS_AS(
+            PlotGroupFile::open(fixture.path).buildSparseIndex(storage), std::runtime_error);
+    }
+    SUBCASE("chunk sizes must cover exactly the data before the index")
+    {
+        uint64_t const end = fixture.header.chunk_index_offset;
+        std::vector<std::vector<ProofFragment>> out(fixture.header.group_size);
+        for (auto index_offset: { end - 1, end + 1 }) {
+            fixture.header.chunk_index_offset = index_offset;
+            fixture.write(bytes);
+            auto plot = PlotGroupFile::open(fixture.path);
+            CHECK_THROWS(plot.buildSparseIndex(storage));
+            CHECK_THROWS_WITH_AS(plot.readChunk(fixture.count - 1, out),
+                "Chunk sizes do not cover the plot group", std::runtime_error);
+        }
+    }
+}
+
+TEST_CASE("readChunk appends the requested fragments and includes both range endpoints")
+{
+    constexpr uint8_t k = 18;
+    constexpr uint64_t span = uint64_t(1) << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
+    ChunkedProofFragments data;
+    auto& chunks = data.proof_fragments_chunks;
+    chunks.resize(PlotGroupFile::getChunkCountForK(k));
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        for (size_t j = 0; j < 50 + i % 16; ++j) {
+            chunks[i].push_back(i * span + 3 * j + 1);
+        }
+    }
+    std::filesystem::create_directories(".test_plots");
+    std::string const path = ".test_plots/read-chunk.gplot";
+    Guard cleanup([&] {
+        std::error_code error;
+        std::filesystem::remove(path, error);
+    });
+    PlotGroupParams params(PlotGroupId {}, k, 2, 0);
+    PlotGroupFile::writeData(path, data, params, PlotGroupFile::PROOFS_PER_CHUNK_BITS, {});
+    auto plot = PlotGroupFile::open(path);
+    for (size_t i: { chunks.size() - 1, size_t(0), chunks.size() / 2 }) {
+        CAPTURE(i);
+        std::array<std::vector<ProofFragment>, 2> out;
+        out[1] = { 17 };
+        plot.readChunk(i, out);
+        CHECK(out[0] == chunks[i]);
+        CHECK(out[1] == std::vector<ProofFragment> { 17 });
+
+        out[0] = { 42 };
+        plot.readChunk(i, out, Range { chunks[i][1], chunks[i][3] });
+        std::vector<ProofFragment> expected { 42, chunks[i][1], chunks[i][2], chunks[i][3] };
+        CHECK(out[0] == expected);
+        plot.readChunk(i, out, Range { chunks[i][0] + 1, chunks[i][1] - 1 });
+        CHECK(out[0] == expected);
+    }
+    std::array<std::vector<ProofFragment>, 1> out;
+    CHECK_THROWS_AS(plot.readChunk(chunks.size(), out), std::runtime_error);
+    CHECK_THROWS_AS(plot.readChunk(0, {}), std::runtime_error);
+
+    uint64_t const too_large = uint64_t(std::vector<uint8_t>{}.max_size()) + 1;
+    PlotGroupFile::ChunkLocations locations { { 0, { plot.getInfo().chunks_pos, too_large } } };
+    CHECK_THROWS_WITH_AS(plot.readProofsInRange({ 0, 0 }, locations),
+        "Chunk size exceeds the buffer or stream limit", std::runtime_error);
+}
+
 TEST_SUITE_END();

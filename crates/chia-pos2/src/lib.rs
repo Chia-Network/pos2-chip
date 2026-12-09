@@ -1,15 +1,19 @@
-use std::ffi::{CString, c_char};
+use std::ffi::{CStr, CString, c_char};
 use std::io::{Error, Result};
 use std::path::{Path, PathBuf};
 
+use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
 
 mod bits;
+#[cfg(any(test, feature = "fuzzing"))]
+#[doc(hidden)]
+pub mod temp_file;
 
 pub const NUM_CHAIN_LINKS: usize = 16;
 
 #[repr(C)]
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 /// This object contains a quality proof along with metadata required to look
 /// up the remaining proof fragments from the plot, to form a partial proof
@@ -20,7 +24,7 @@ pub struct QualityChain {
 /// This object ties a quality chain to a plot index.
 /// This must reflect the struct by the same name in the C++ side.
 #[repr(C)]
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct PlotQualityChain {
     pub chain: QualityChain,
@@ -44,6 +48,15 @@ pub struct PlotGroupInfo {
     memo_length: u8,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Checkpoint {
+    // Bit offset of the next size code in the compressed index, or the end of the last code.
+    bit_position: u64,
+    // Byte offset of the next chunk in the plot file, or the start of the index after the last chunk.
+    chunk_offset: u64,
+}
+
 unsafe extern "C" {
     // these C functions are defined in src/api.cpp
 
@@ -64,6 +77,17 @@ unsafe extern "C" {
         output: *mut PlotQualityChain,
         in_out_max_outputs: *mut u32,
         plot_index_base: u16,
+        index_info: *const PlotGroupInfo,
+        checkpoints: *const Checkpoint,
+        checkpoint_count: usize,
+    ) -> bool;
+
+    safe fn plot_group_checkpoint_count(k: u8) -> usize;
+    fn plot_group_build_index(
+        path: *const c_char,
+        out_info: *mut PlotGroupInfo,
+        checkpoints: *mut Checkpoint,
+        checkpoint_count: usize,
     ) -> bool;
 
     // Converts full proof to quality string (does not validate).
@@ -295,9 +319,37 @@ pub fn serialize_quality(
     ret
 }
 
-/// Farmer wide state for prover
+struct SparseIndex {
+    info: PlotGroupInfo,
+    checkpoints: Box<[Checkpoint]>,
+}
+
+impl SparseIndex {
+    fn load(path: &CStr, k: u8) -> Result<Self> {
+        let count = plot_group_checkpoint_count(k);
+        if count == 0 {
+            return Err(Error::other("Invalid plot size for sparse index"));
+        }
+        let mut info = PlotGroupInfo::default();
+        let mut checkpoints = vec![Checkpoint::default(); count].into_boxed_slice();
+        // SAFETY: Both outputs are exclusively borrowed and the path lives through the call.
+        if !unsafe {
+            plot_group_build_index(path.as_ptr(), &mut info, checkpoints.as_mut_ptr(), count)
+        } {
+            return Err(Error::other("Failed to build plot group index"));
+        }
+        Ok(Self { info, checkpoints })
+    }
+}
+
+/// Holds metadata and index checkpoints for an immutable plot group file.
+///
+/// Lookups share the checkpoints and open their own file streams.
+/// Create a new prover when the file is replaced.
 #[derive(Serialize, Deserialize)]
 pub struct Prover {
+    #[serde(skip)]
+    index: OnceCell<SparseIndex>,
     path: PathBuf,
     plot_group_id: Bytes32,
     memo: Vec<u8>,
@@ -328,6 +380,7 @@ impl Prover {
         }
 
         Ok(Prover {
+            index: OnceCell::new(),
             path: plot_group_path.to_path_buf(),
             plot_group_id: info.plot_group_id,
             memo: memo_buf[..info.memo_length as usize].to_vec(),
@@ -345,38 +398,67 @@ impl Prover {
         self.get_qualities_for_challenge_with_base_index(challenge, 0)
     }
 
+    #[cfg(feature = "fuzzing")]
+    #[doc(hidden)]
+    pub fn build_sparse_index(&self) -> Result<()> {
+        SparseIndex::load(&self.c_path()?, self.size).map(|_| ())
+    }
+
     fn get_qualities_for_challenge_with_base_index(
         &self,
         challenge: &Bytes32,
         plot_index_base: u16,
     ) -> Result<Vec<PlotQualityChain>> {
-        // Sanity check.
-        // Because tests want to try different plot indices, we must have a way to
-        // be able to give the prover an artificial offset for where to the plot
-        // index 'starts'. We can only create single-plot groups from this repo,
-        // and as plot groups indices are contiguous, we opt for an artificial starting offset.
-        // This function must remain private and not expose the `plot_index_base` parameter,
-        // as it is ONLY meant to be used by tests as stated.
-        // The public interface above, however, ALWAYS passes '0' as that parameter.
-        // So this should never execute in that scenario.
+        let path = self.c_path()?;
+        let index = self
+            .index
+            .get_or_try_init(|| SparseIndex::load(&path, self.size))?;
+        self.lookup_qualities(&path, challenge, plot_index_base, Some(index))
+    }
+
+    #[cfg(any(test, feature = "fuzzing"))]
+    #[doc(hidden)]
+    pub fn get_qualities_without_index_cache(
+        &self,
+        challenge: &Bytes32,
+    ) -> Result<Vec<PlotQualityChain>> {
+        self.lookup_qualities(&self.c_path()?, challenge, 0, None)
+    }
+
+    fn c_path(&self) -> Result<CString> {
+        Ok(CString::new(
+            self.path
+                .to_str()
+                .ok_or_else(|| Error::other("invalid path"))?,
+        )?)
+    }
+
+    fn lookup_qualities(
+        &self,
+        plot_path: &CStr,
+        challenge: &Bytes32,
+        plot_index_base: u16,
+        index: Option<&SparseIndex>,
+    ) -> Result<Vec<PlotQualityChain>> {
+        // Only tests assign a nonzero starting index to a single-plot group.
         #[cfg(not(test))]
-        {
-            if plot_index_base != 0 {
-                return Err(Error::other("unexpected non-zero plot index base"));
-            }
+        if plot_index_base != 0 {
+            return Err(Error::other("unexpected non-zero plot index base"));
         }
-
-        let Some(plot_path) = self.path.to_str() else {
-            return Err(Error::other("invalid path"));
-        };
-
-        let plot_path = CString::new(plot_path)?;
 
         // Better safe than sorry (hitting the disk twice), reserve enough space to ensure all proofs fit.
         let cap = std::cmp::max(16, self.group_size as usize * 5);
         let mut results = Vec::<PlotQualityChain>::with_capacity(cap);
 
         let mut num_results = results.capacity() as u32;
+        let (info, checkpoints, count) = match index {
+            Some(index) => (
+                &index.info as *const PlotGroupInfo,
+                index.checkpoints.as_ptr(),
+                index.checkpoints.len(),
+            ),
+            None => (std::ptr::null(), std::ptr::null(), 0),
+        };
 
         // We look at most twice so that if our results buffer is not big enough
         // for the number of proofs obtained, then we resize it to the required
@@ -387,6 +469,7 @@ impl Prover {
             // challenge must point to 32 bytes
             // plot_file must be a null-terminated string
             // output must point to "num_outputs" objects
+            // A supplied index stays alive for the duration of this call.
             unsafe {
                 let ok = qualities_for_challenge(
                     plot_path.as_ptr(),
@@ -394,6 +477,9 @@ impl Prover {
                     results.as_mut_ptr(),
                     &mut num_results,
                     plot_index_base,
+                    info,
+                    checkpoints,
+                    count,
                 );
 
                 if !ok {
@@ -515,6 +601,13 @@ mod tests {
                 .get_qualities_for_challenge_with_base_index(&challenge, index)
                 .expect("get_qualities_for_challenge");
 
+            assert_eq!(
+                qualities,
+                prover
+                    .lookup_qualities(&prover.c_path().unwrap(), &challenge, index, None)
+                    .unwrap(),
+            );
+
             // `qualities_for_challenge()` must never return duplicate quality chains.
             let mut uniq = HashSet::<[u64; NUM_CHAIN_LINKS]>::with_capacity(qualities.len());
             for q in &qualities {
@@ -600,36 +693,68 @@ mod tests {
         }
     }
 
-    /// Creates a deterministic k=18 plot (cached in temp) and checks a hard-coded
-    /// challenge known to make `get_qualities_for_challenge()` return duplicate
-    /// quality chains today.
-    ///
-    /// Found by scanning LE `challenge_idx` values against this plot; challenge
-    /// `5775` returns 2 qualities with only 1 unique chain.
-    ///
-    /// Asserts the intended invariant (no duplicates). Fails until the
-    /// prover/chainer deduplicates results.
+    fn single_plot_fixture() -> &'static Path {
+        static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| {
+            let path =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("pos2_dup_qualities_k18.gplot");
+            if !path.exists() {
+                create_v2_single_plot_group(&path, 18, 2, &[0x12; 32], 0, 0, &[0; 112])
+                    .expect("create test plot");
+            }
+            path
+        })
+    }
+
+    #[test]
+    fn sparse_index_capacity_matches_plot_size() {
+        for (k, count) in [(18, 2), (20, 5), (22, 17), (24, 65), (26, 257), (28, 1025)] {
+            assert_eq!(plot_group_checkpoint_count(k), count);
+        }
+        for k in [0, 17, 19, 30, u8::MAX] {
+            assert_eq!(plot_group_checkpoint_count(k), 0);
+        }
+        assert_eq!(std::mem::size_of::<Checkpoint>(), 16);
+    }
+
+    #[test]
+    fn sparse_index_retries_after_read_error() {
+        use std::io::Write;
+
+        let bytes = std::fs::read(single_plot_fixture()).unwrap();
+        let (prefix, tail) = bytes.split_at(bytes.len() - 3);
+        let mut plot = temp_file::TempFile::new().unwrap();
+        plot.file.write_all(prefix).unwrap();
+
+        let prover = Prover::new(plot.path()).unwrap();
+        assert!(prover.get_qualities_for_challenge(&[0; 32]).is_err());
+        plot.file.write_all(tail).unwrap();
+        assert!(prover.get_qualities_for_challenge(&[0; 32]).is_ok());
+    }
+
+    #[test]
+    fn deserialized_prover_rebuilds_sparse_index() {
+        let prover = Prover::new(single_plot_fixture()).unwrap();
+        let challenge = [0; 32];
+        let expected = prover.get_qualities_for_challenge(&challenge).unwrap();
+        let metadata = serde_json::to_value(&prover).unwrap();
+        assert!(metadata.get("index").is_none());
+
+        let restored: Prover = serde_json::from_value(metadata).unwrap();
+        assert!(restored.index.get().is_none());
+        assert_eq!(
+            restored.get_qualities_for_challenge(&challenge).unwrap(),
+            expected
+        );
+        assert!(restored.index.get().is_some());
+    }
+
     #[test]
     fn test_no_duplicate_qualities_for_known_challenge() {
-        let k = 18u8;
-        let strength = 2u8;
-        let index = 0u16;
-        let meta_group = 0u8;
-        let plot_id = [0x12u8; 32];
-        let memo = [0u8; 112];
-        let plot_path = std::env::current_dir()
-            .unwrap()
-            .join("pos2_dup_qualities_k18.gplot");
-        if !plot_path.exists() {
-            create_v2_single_plot_group(
-                &plot_path, k, strength, &plot_id, index, meta_group, &memo,
-            )
-            .expect("create_v2_plot");
-        }
-
-        let prover = Prover::new(&plot_path).expect("open prover");
-        assert_eq!(prover.size(), k);
-        assert_eq!(prover.get_strength(), strength);
+        let plot_path = single_plot_fixture();
+        let prover = Prover::new(plot_path).expect("open prover");
+        assert_eq!(prover.size(), 18);
+        assert_eq!(prover.get_strength(), 2);
 
         // Deterministic challenge that currently yields duplicate quality chains.
         // Without fragment deduplication, this challenge returns seven chains instead of five.

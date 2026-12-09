@@ -122,9 +122,11 @@ dependencies = [
  "arbitrary",
  "cc",
  "criterion",
+ "once_cell",
  "rstest",
  "serde",
  "serde-big-array",
+ "serde_json",
 ]
 
 [[package]]
@@ -477,9 +479,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.175"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a82ae493e598baaea5209805c49bbf2ea7de956d50d7da0da1164f9c6d28543"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libfuzzer-sys"

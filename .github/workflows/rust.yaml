@@ -79,6 +79,8 @@ jobs:
       matrix:
         package:
           - name: chia-pos2
+            env:
+              CXX: clang++
         toolchain:
           - nightly-2026-08-01
         max_total_time:

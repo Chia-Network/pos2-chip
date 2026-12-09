@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -449,7 +451,31 @@ public:
         uint8_t     strength;
         uint8_t     meta_group;
         uint8_t     memo_length;
+
+        bool operator==(Info const&) const = default;
     };
+
+    static constexpr size_t CHUNKS_PER_CHECKPOINT = 4096;
+
+    struct Checkpoint {
+        // Bit offset of the next size code in the compressed index, or the end of the last code.
+        uint64_t bit_position;
+        // Byte offset of the next chunk in the plot file, or the start of the index after the last chunk.
+        uint64_t chunk_offset;
+    };
+
+    struct SparseIndex {
+        Info info;
+        std::span<Checkpoint const> checkpoints;
+    };
+
+    struct ChunkLocation {
+        uint64_t offset;
+        uint64_t size;
+    };
+
+    // The key is the zero-based chunk index within the plot group.
+    using ChunkLocations = std::map<uint64_t, ChunkLocation>;
 
     static PlotGroupFile open(std::string const& path)
     {
@@ -496,9 +522,9 @@ public:
 
         // Find the file size to ensure the chunks sizes pos is valid
         in.seekg(0, std::ifstream::end);
-        auto const file_size = static_cast<size_t>(in.tellg());
+        auto const file_size = static_cast<uint64_t>(in.tellg());
 
-        if (info.chunk_index_offset >= file_size) {
+        if (info.chunk_index_offset < info.chunks_pos || info.chunk_index_offset >= file_size) {
             throw std::runtime_error("Invalid chunk index offset");
         }
 
@@ -751,17 +777,126 @@ public:
         return static_cast<uint64_t>(out.tellp());
     }
 
-    std::vector<std::vector<ProofFragment>> readProofsInRange(Range const& range)
+    static size_t getCheckpointCountForK(uint8_t k)
     {
-        uint64_t const range_per_chunk = getRangePerChunk();
-        uint64_t const chunk_start = range.start / range_per_chunk;
-        uint64_t const chunk_end = (range.end - 1) / range_per_chunk;
+        if (k < K_MIN || k > K_MAX || (k & 1) != 0) {
+            return 0;
+        }
+        // The extra checkpoint marks the end of the last block.
+        return cdiv(getChunkCountForK(k), CHUNKS_PER_CHECKPOINT) + 1;
+    }
+
+    SparseIndex buildSparseIndex(std::span<Checkpoint> checkpoints)
+    {
+        if (checkpoints.size() != getCheckpointCountForK(info_.k)) {
+            throw std::invalid_argument("Incorrect plot group checkpoint count");
+        }
+        uint64_t const count = getChunkCount();
+        uint64_t const bytes = info_.chunk_index_compressed_size;
+        // Each entry needs a sign, a remainder and a unary terminator, and fits in 64 bits.
+        auto const min_index_bytes = cdiv(count * (2 + gsz_rice_k_for_g(info_.group_size)), 8);
+        if (bytes < min_index_bytes || bytes > count * sizeof(uint64_t)) {
+            throw std::runtime_error("Invalid plot group index bounds");
+        }
+        auto buffer = readIndexBytes(0, bytes);
+        BitReader reader(buffer, bytes * 8);
+        uint64_t offset = info_.chunks_pos;
+        // A chunk needs a length byte, an ANS byte and at least one k-7 bit delta.
+        uint64_t const min_chunk_size = 2 + cdiv(info_.k - 7, 8);
+        std::array<uint64_t, CHUNKS_PER_CHECKPOINT> sizes;
+        for (uint64_t first = 0; first < count; first += CHUNKS_PER_CHECKPOINT) {
+            checkpoints[first / CHUNKS_PER_CHECKPOINT] = { reader.position(), offset };
+            auto block = std::span(sizes).first(std::min<uint64_t>(sizes.size(), count - first));
+            gsz_decode(block, info_.group_size, reader);
+            for (auto size: block) {
+                if (size < min_chunk_size) {
+                    throw std::runtime_error("Chunk is too small to hold a proof fragment");
+                }
+                if (size > info_.chunk_index_offset - offset) {
+                    throw std::runtime_error("Chunk extends into the plot group index");
+                }
+                offset += size;
+            }
+        }
+        if (offset != info_.chunk_index_offset) {
+            throw std::runtime_error("Chunk sizes do not cover the plot group");
+        }
+        auto const end_bit = reader.position();
+        auto const padding = bytes * 8 - end_bit;
+        if (padding >= 8 || (padding > 0 && reader.read_u64(static_cast<uint32_t>(padding)) != 0)) {
+            throw std::runtime_error("Unexpected trailing data in plot group index");
+        }
+        // Exclude byte padding from the final checkpoint.
+        checkpoints.back() = { end_bit, offset };
+        return { info_, checkpoints };
+    }
+
+    ChunkLocations locateChunks(SparseIndex const& index, std::span<Range const> ranges)
+    {
+        if (info_ != index.info) {
+            throw std::runtime_error("Plot group has changed since the index was built");
+        }
+        if (index.checkpoints.size() != getCheckpointCountForK(info_.k)) {
+            throw std::invalid_argument("Incorrect plot group checkpoint count");
+        }
+        ChunkLocations locations;
+        for (Range const& range: ranges) {
+            auto const [first, last] = chunkRange(range);
+            for (uint64_t chunk = first; chunk <= last; ++chunk) {
+                locations.try_emplace(chunk);
+            }
+        }
+
+        // Resolve chunks in index order so each block is read and decoded once.
+        std::array<uint64_t, CHUNKS_PER_CHECKPOINT> sizes;
+        for (auto it = locations.begin(); it != locations.end();) {
+            uint64_t const block = it->first / CHUNKS_PER_CHECKPOINT;
+            auto const& start = index.checkpoints[block];
+            auto const& end = index.checkpoints[block + 1];
+            uint64_t const first_byte = start.bit_position / 8;
+            auto buffer = readIndexBytes(first_byte, cdiv(end.bit_position, 8));
+            BitReader reader(buffer, end.bit_position - first_byte * 8);
+            if (auto skip = start.bit_position % 8) {
+                reader.read_u64(static_cast<uint32_t>(skip));
+            }
+
+            uint64_t const first_chunk = block * CHUNKS_PER_CHECKPOINT;
+            auto const next_block = locations.lower_bound(first_chunk + CHUNKS_PER_CHECKPOINT);
+            uint64_t const last_chunk = std::prev(next_block)->first;
+            auto prefix = std::span(sizes).first(last_chunk - first_chunk + 1);
+            gsz_decode(prefix, info_.group_size, reader);
+            uint64_t offset = start.chunk_offset;
+            uint64_t chunk = first_chunk;
+            for (auto size: prefix) {
+                if (size > end.chunk_offset - offset) {
+                    throw std::runtime_error("Chunk extends beyond its checkpoint");
+                }
+                if (chunk == it->first) {
+                    it->second = { offset, size };
+                    ++it;
+                }
+                offset += size;
+                ++chunk;
+            }
+        }
+        return locations;
+    }
+
+    std::vector<std::vector<ProofFragment>> readProofsInRange(
+        Range const& range, ChunkLocations const& locations = {})
+    {
+        auto const [chunk_start, chunk_end] = chunkRange(range);
 
         std::vector<std::vector<ProofFragment>> plot_proof_fragments(info_.group_size);
         plot_proof_fragments.resize(info_.group_size);
 
         for (uint64_t c = chunk_start; c <= chunk_end; c++) {
-            readChunk(c, plot_proof_fragments, range);
+            if (locations.empty()) {
+                readChunk(c, plot_proof_fragments, range);
+            }
+            else {
+                readChunkAt(c, locations.at(c), plot_proof_fragments, range);
+            }
         }
 
         return plot_proof_fragments;
@@ -769,12 +904,6 @@ public:
 
     void readChunk(const uint64_t chunk_index, std::span<std::vector<ProofFragment>> out_fragments, std::optional<Range> target_range = std::nullopt)
     {
-        if (out_fragments.size() < info_.group_size) {
-            throw std::runtime_error("Output plot proof fragment span is too small");
-        }
-
-        out_fragments = out_fragments.subspan(0, info_.group_size);
-
         if (chunk_offsets_.empty()) {
             readChunkOffsets();
         }
@@ -783,25 +912,54 @@ public:
             throw std::runtime_error("Chunk index is out of range");
         }
 
-        uint64_t const REGION_RANGE = getRangePerChunk();
-        uint64_t const ENTRIES_PER_REGION = 1ull << PROOFS_PER_CHUNK_BITS;
+        uint64_t const offset = chunk_offsets_[chunk_index];
+        uint64_t const end = chunk_index + 1 == chunk_offsets_.size()
+            ? info_.chunk_index_offset
+            : chunk_offsets_[chunk_index + 1];
+        readChunkAt(chunk_index, { offset, end - offset }, out_fragments, target_range);
+    }
 
-        uint64_t const chunk_count  = getChunkCount();
-        uint64_t const chunk_offset = chunk_offsets_[chunk_index];
+private:
+    Range chunkRange(Range const& range) const
+    {
+        uint64_t const span = getRangePerChunk();
+        if (range.start > range.end || range.end / span >= getChunkCount()) {
+            throw std::out_of_range("Invalid chunk range");
+        }
+        return { range.start / span, range.end / span };
+    }
 
-        size_t chunk_size = 0;
-        if (chunk_index == chunk_count - 1) {
-            chunk_size = size_t(info_.chunk_index_offset - chunk_offset);
-        } else {
-            chunk_size = size_t(chunk_offsets_[chunk_index+1] - chunk_offset);
+    std::vector<uint64_t> readIndexBytes(uint64_t begin, uint64_t end)
+    {
+        std::vector<uint64_t> buffer(cdiv(end - begin, 8));
+        file_.seekg(info_.chunk_index_offset + begin, std::ifstream::beg);
+        file_.read(reinterpret_cast<char*>(buffer.data()), end - begin);
+        return buffer;
+    }
+
+    void readChunkAt(uint64_t chunk_index,
+        ChunkLocation location,
+        std::span<std::vector<ProofFragment>> out_fragments,
+        std::optional<Range> target_range)
+    {
+        if (out_fragments.size() < info_.group_size) {
+            throw std::runtime_error("Output plot proof fragment span is too small");
         }
 
-        file_.seekg(chunk_offset, std::ifstream::beg);
+        out_fragments = out_fragments.subspan(0, info_.group_size);
 
+        uint64_t const REGION_RANGE = getRangePerChunk();
+        uint64_t const ENTRIES_PER_REGION = 1ull << PROOFS_PER_CHUNK_BITS;
+        auto const [chunk_offset, chunk_size] = location;
         std::vector<uint8_t> chunk_buffer{};
-        chunk_buffer.resize(chunk_size);
+        if (chunk_size > chunk_buffer.max_size() || !std::in_range<std::streamsize>(chunk_size)) {
+            throw std::runtime_error("Chunk size exceeds the buffer or stream limit");
+        }
+        chunk_buffer.resize(static_cast<size_t>(chunk_size));
 
-        file_.read(reinterpret_cast<char*>(chunk_buffer.data()), chunk_size);
+        file_.seekg(chunk_offset, std::ifstream::beg);
+        file_.read(reinterpret_cast<char*>(chunk_buffer.data()),
+            static_cast<std::streamsize>(chunk_buffer.size()));
 
         std::span<uint8_t> chunk_reader = chunk_buffer;
 
@@ -1005,6 +1163,7 @@ public:
         }
     }
 
+public:
     PlotGroupParams getGroupProofParams() const
     {
         return PlotGroupParams(info_.group_id, info_.k, info_.strength, info_.meta_group);
@@ -1059,13 +1218,7 @@ private:
             return;
         }
 
-        file_.seekg(info_.chunk_index_offset, std::ifstream::beg);
-
-        // Must be uint64s as we will read as a bitfield stored in 64-bit fields
-        std::vector<uint64_t> read_buffer(cdiv(info_.chunk_index_compressed_size, 8));
-
-        file_.read(reinterpret_cast<char*>(read_buffer.data()), info_.chunk_index_compressed_size);
-
+        auto read_buffer = readIndexBytes(0, info_.chunk_index_compressed_size);
         BitReader reader(read_buffer, (size_t)info_.chunk_index_compressed_size * 8);
         
         chunk_offsets_.resize(chunk_count);
@@ -1077,6 +1230,9 @@ private:
             uint64_t next_offset = prev_offset + chunk_offsets_[i];
             chunk_offsets_[i] = prev_offset;
             prev_offset = next_offset;
+        }
+        if (prev_offset != info_.chunk_index_offset) {
+            throw std::runtime_error("Chunk sizes do not cover the plot group");
         }
     }
     catch (std::exception const&) {

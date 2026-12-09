@@ -438,7 +438,13 @@ inline int64_t gsz_decode_delta(uint32_t const k, BitReader& reader) {
 
     uint64_t const q = reader.read_unary_64(); // quotient
 
+    if (q + k + 2 > 64) {
+        throw std::runtime_error("Chunk size code exceeds 64 bits");
+    }
     uint64_t const mag       = (q << k) | r;
+    if (mag == 0 && sign_bit != 0) {
+        throw std::runtime_error("Invalid negative zero in chunk size code");
+    }
     uint64_t const sign_mask = 0ull - sign_bit;
     int64_t  const delta     = int64_t((mag ^ sign_mask) + sign_bit);
 
