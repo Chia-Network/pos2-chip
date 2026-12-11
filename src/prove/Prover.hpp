@@ -139,7 +139,9 @@ public:
     //       the proofs can validate properly.
     //       Normally plot groups are assumed to be packed and starting at index zero,
     //       so this is merely a workaround for testing.
-    std::vector<PlotQualityChains> prove(std::span<uint8_t const, 32> const challenge, uint16_t plot_index_base = 0)
+    std::vector<PlotQualityChains> prove(std::span<uint8_t const, 32> const challenge,
+        uint16_t plot_index_base = 0,
+        PlotGroupFile::SparseIndex const* index = nullptr)
     {
         // Since this is only meant for single-plot groups, we're enforcing it here
         if (plot_index_base != 0 && plot_group_.getInfo().group_size > 1) {
@@ -150,9 +152,14 @@ public:
         PlotGroupParams group_params = plot_group_.getGroupProofParams();
 
         std::array<std::vector<std::vector<ProofFragment>>, NUM_CHALLENGE_SETS> proof_fragments_per_set_per_plot;
+        auto const selected_sets
+            = ChallengeSetSelector::selectChallengeSets(group_params, challenge);
+        auto const locations = index
+            ? plot_group_.locateChunks(*index, selected_sets.fragment_set_ranges)
+            : PlotGroupFile::ChunkLocations {};
         for (int i = 0; i < NUM_CHALLENGE_SETS; ++i) {
-            SelectedChallengeSets selected_sets = ChallengeSetSelector::selectChallengeSets(group_params, challenge);
-            proof_fragments_per_set_per_plot[i] = plot_group_.readProofsInRange(selected_sets.fragment_set_ranges[i]);
+            proof_fragments_per_set_per_plot[i]
+                = plot_group_.readProofsInRange(selected_sets.fragment_set_ranges[i], locations);
         }
 
         PlotGroupFile::Info info = plot_group_.getInfo();

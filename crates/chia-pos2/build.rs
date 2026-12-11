@@ -41,6 +41,17 @@ fn main() {
         // This enables libc++ hardening
         build.define("_LIBCPP_HARDENING_MODE", "_LIBCPP_HARDENING_MODE_DEBUG");
     }
+    if is_fuzzing {
+        // Let libFuzzer follow branches inside the C++ plot reader.
+        build.flag_if_supported("-fsanitize-coverage=inline-8bit-counters,pc-table,trace-cmp");
+        // Apple Clang's AddressSanitizer runtime is incompatible with rustc's runtime.
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+            && std::env::var("CARGO_CFG_SANITIZE")
+                .is_ok_and(|s| s.split(',').any(|v| v == "address"))
+        {
+            build.flag_if_supported("-fsanitize=address");
+        }
+    }
     build.compile("chiapos_c");
 
     cc::Build::new()

@@ -13,7 +13,7 @@ arbitrary = { workspace = true }
 
 [dependencies.chia-pos2]
 path = ".."
-features = ["arbitrary"]
+features = ["arbitrary", "fuzzing"]
 
 [[bin]]
 name = "solver"
@@ -32,6 +32,13 @@ bench = false
 [[bin]]
 name = "prover"
 path = "fuzz_targets/prover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "build_sparse_index"
+path = "fuzz_targets/build_sparse_index.rs"
 test = false
 doc = false
 bench = false

@@ -16,9 +16,11 @@ repository = "https://github.com/Chia-Network/pos2/crates/chia-pos2"
 bench = false
 
 [features]
+fuzzing = []
 arbitrary = ["dep:arbitrary"]
 
 [dependencies]
+once_cell = "1"
 serde = { workspace = true }
 serde-big-array = { workspace = true }
 arbitrary = { workspace = true, features = ["derive"], optional = true }
@@ -27,6 +29,7 @@ arbitrary = { workspace = true, features = ["derive"], optional = true }
 cc = { workspace = true }
 
 [dev-dependencies]
+serde_json = "1"
 criterion = { workspace = true }
 rstest = { workspace = true }
 

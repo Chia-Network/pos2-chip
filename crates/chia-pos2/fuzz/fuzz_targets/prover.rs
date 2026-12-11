@@ -18,11 +18,12 @@ static PLOTS: OnceLock<Vec<Prover>> = OnceLock::new();
 fn create_test_plots() {
     let mut p = Vec::<Prover>::with_capacity(10);
     for i in 0..10 {
-        let filename = format!("fuzzing-plot-{i}.plot2");
+        // The k20 plot has four checkpoint blocks.
+        let k = if i == 0 { 20 } else { 18 };
+        let filename = format!("fuzzing-plot-v2-k{k}-{i}.gplot");
         let path = Path::new(&filename);
         if !exists(path).expect("exists") {
             let strength = 2 + i % 3;
-            let k = 18;
             let index = 0;
             let meta_group = 0;
             let plot_group_id: Vec<u8> = std::iter::repeat_n(i, 32).collect();
@@ -48,6 +49,9 @@ fuzz_target!(init: { create_test_plots(); }, |challenge: Bytes32| {
 
     for plot in PLOTS.get().unwrap() {
         let qualities = plot.get_qualities_for_challenge(&challenge).expect("get_qualities_for_challenge()");
+
+        let uncached = plot.get_qualities_without_index_cache(&challenge).expect("uncached qualities");
+        assert_eq!(qualities, uncached);
 
         // `qualities_for_challenge()` must never return duplicate quality chains.
         let mut uniq = HashSet::<[u64; NUM_CHAIN_LINKS]>::with_capacity(qualities.len());

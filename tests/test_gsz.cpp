@@ -342,6 +342,23 @@ TEST_CASE("gsz-delta-unary-too-long")
     }
 }
 
+TEST_CASE("gsz-delta-rejects-overlong-codes-and-negative-zero")
+{
+    for (uint32_t k: { 0u, 4u, 12u }) {
+        CAPTURE(k);
+        ReferenceBits overlong;
+        overlong.delta(int64_t(max_magnitude(k) + 1), k);
+        REQUIRE(overlong.bit_count == 65);
+        BitReader reader(overlong.fields, overlong.bit_count);
+        CHECK_THROWS_AS(decode_delta(k, reader), std::runtime_error);
+
+        ReferenceBits negative_zero;
+        negative_zero.append(1, k + 2);
+        BitReader zero_reader(negative_zero.fields, negative_zero.bit_count);
+        CHECK_THROWS_AS(decode_delta(k, zero_reader), std::runtime_error);
+    }
+}
+
 TEST_CASE("gsz-sizes-round-trip")
 {
     // Check mixed size sequences, repeated calls, and preserved bits before and after the index.

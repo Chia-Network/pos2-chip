@@ -60,16 +60,25 @@ struct PlotQualityChain {
 //      output buffer length to its capacity, if in_out_output_count is greater.
 // @param plot_index_base: Unless testing a single-plot group (group_size=1),
 //          plot_index_base should always be 0.
+// Pass null pointers and a zero count for a lookup without checkpoints.
 bool qualities_for_challenge(char const* plot_group_file,
     uint8_t const* challenge,
     PlotQualityChain* output,
     uint32_t* in_out_output_count,
-    uint16_t plot_index_base)
+    uint16_t plot_index_base,
+    PlotGroupFile::Info const* index_info,
+    PlotGroupFile::Checkpoint const* checkpoints,
+    size_t checkpoint_count)
 try {
     if (plot_group_file == nullptr || challenge == nullptr) {
         return false;
     }
     if (output == nullptr || in_out_output_count == nullptr) {
+        return false;
+    }
+
+    if ((index_info == nullptr) != (checkpoints == nullptr)
+        || (checkpoints == nullptr && checkpoint_count != 0)) {
         return false;
     }
 
@@ -79,8 +88,11 @@ try {
 
     std::span<uint8_t const, 32> const challenge_arr(challenge, challenge + 32);
 
-    std::vector<PlotQualityChains> chains_per_plot;
-    chains_per_plot = p.prove(challenge_arr, plot_index_base);
+    std::optional<PlotGroupFile::SparseIndex> index;
+    if (index_info) {
+        index = PlotGroupFile::SparseIndex { *index_info, { checkpoints, checkpoint_count } };
+    }
+    auto chains_per_plot = p.prove(challenge_arr, plot_index_base, index ? &*index : nullptr);
 
     uint32_t result_count = 0;
     std::span<PlotQualityChain> results(output, output + output_capacity);
@@ -104,6 +116,23 @@ catch (std::exception const&) {
     return false;
 }
 
+size_t plot_group_checkpoint_count(uint8_t k) { return PlotGroupFile::getCheckpointCountForK(k); }
+
+bool plot_group_build_index(char const* path,
+    PlotGroupFile::Info* out_info,
+    PlotGroupFile::Checkpoint* checkpoints,
+    size_t checkpoint_count)
+try {
+    if (!path || !out_info || !checkpoints) {
+        return false;
+    }
+    auto plot = PlotGroupFile::open(path);
+    *out_info = plot.buildSparseIndex({ checkpoints, checkpoint_count }).info;
+    return true;
+}
+catch (std::exception const&) {
+    return false;
+}
 
 // Converts full proof bytes to quality string (does not validate the proof).
 // plot_id must point to 32 bytes

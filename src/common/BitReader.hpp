@@ -6,6 +6,9 @@
 #include <stdexcept>
 #include <utility>
 #include <bit>
+#if !POS2_TEST_ASSERT_OVERRIDE
+#include <cassert>
+#endif
 
 struct Bits {
     inline static uint64_t count_trailing_ones(uint64_t const value) {
@@ -41,6 +44,8 @@ public:
             throw std::runtime_error("Bit length is greater than the field capacity");
         }
     }
+
+    size_t position() const { return pos_; }
 
     inline uint64_t read_one() {
         if (pos_ >= bit_length_) {
